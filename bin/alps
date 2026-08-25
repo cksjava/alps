@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# ALPS — AryaLinux Package System
+# Port-based package manager for BLFS/extra packages.
+
+set -euo pipefail
+
+ALPS_ROOT="${ALPS_ROOT:-/usr/lib/alps}"
+ALPS_ETC="${ALPS_ETC:-/etc/alps}"
+ALPS_STATE="${ALPS_STATE:-/var/lib/alps}"
+ALPS_PORTS="${ALPS_PORTS:-/var/lib/alps/ports}"
+# Tarball cache + build trees — never under LFS /sources.
+ALPS_SOURCES="${ALPS_SOURCES:-/var/lib/alps/sources}"
+ALPS_WORK="${ALPS_WORK:-/var/lib/alps/work}"
+ALPS_BOOTSCRIPTS="${ALPS_BOOTSCRIPTS:-/usr/share/alps/bootscripts}"
+ALPS_SYSTEMD_UNITS="${ALPS_SYSTEMD_UNITS:-/usr/share/alps/systemd-units}"
+
+# shellcheck source=core.sh
+source "${ALPS_ROOT}/core.sh"
+
+alps_usage() {
+  alps_banner
+  cat <<EOF
+Usage:
+  alps install <name> [--reinstall] [-y|--yes]
+      Show install plan, ask for confirmation, then fetch/build (use -y to skip prompt)
+  alps fetch <name>
+      Download tarball/patches into /var/lib/alps/sources (not LFS /sources)
+  alps plan <name>
+      Print the install order as a space-separated list
+  alps remove <name>
+      Remove install metadata (files are not auto-purged)
+  alps sync
+      Pull/update ports from ALPS_REPO_GIT (or ALPS_REPO_URL) into /var/lib/alps/ports
+  alps sync --self
+  alps self-update
+      Update ALPS itself from ALPS_SELF_GIT (binaries/libs; keeps your repos.conf)
+  alps search <query>
+      Search available ports
+  alps list
+      List installed packages (name, version, install time)
+  alps info <name>
+      Show installed or available package metadata
+  alps bootscript install-<target>
+      Install a script from vendored BLFS bootscripts (\$ALPS_BOOTSCRIPTS)
+  alps unit install-<target>
+      Install a unit from vendored BLFS systemd units (\$ALPS_SYSTEMD_UNITS)
+  alps run-port <path>
+      Run a legacy .port.sh
+  alps help
+      Show this help
+
+Ports: /var/lib/alps/ports/<name>/{meta.yaml,build.sh,...} or <name>.alps.port
+Seed:  /usr/share/alps/ports/
+State: /var/lib/alps/installed/*.meta
+Sources/work: /var/lib/alps/sources and /var/lib/alps/work
+Ports repo: ALPS_REPO_GIT in /etc/alps/repos.conf (github.com/cksjava/aryalinux-ports)
+ALPS repo:  ALPS_SELF_GIT in /etc/alps/repos.conf (github.com/cksjava/alps)
+EOF
+}
+
+cmd="${1:-}"
+shift || true
+
+case "$cmd" in
+  ""|-h|--help|help)
+    alps_usage
+    ;;
+  *)
+    alps_banner
+    case "$cmd" in
+      install)
+        alps_install "$@"
+        ;;
+      fetch)
+        alps_fetch "$@"
+        ;;
+      plan)
+        alps_plan "$@"
+        ;;
+      remove)
+        alps_remove "$@"
+        ;;
+      sync)
+        alps_sync "$@"
+        ;;
+      self-update|update-self|selfupdate)
+        alps_self_update "$@"
+        ;;
+      search)
+        alps_search "$@"
+        ;;
+      list)
+        alps_list "$@"
+        ;;
+      info)
+        alps_info "$@"
+        ;;
+      bootscript)
+        alps_bootscript "$@"
+        ;;
+      unit|systemd-unit|systemd-units)
+        alps_unit "$@"
+        ;;
+      run-port)
+        alps_run_port "$@"
+        ;;
+      *)
+        alps_die "unknown command: $cmd (try: alps help)"
+        ;;
+    esac
+    ;;
+esac

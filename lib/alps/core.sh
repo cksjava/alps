@@ -1,0 +1,954 @@
+# ALPS core helpers — AryaLinux Package System
+
+ALPS_NAME="ALPS"
+ALPS_FULL_NAME="AryaLinux Package System"
+ALPS_VERSION="0.2.3"
+ALPS_AUTHOR="Chandrakant Singh"
+ALPS_AUTHOR_EMAIL="cks3383@gmail.com"
+ALPS_DESCRIPTION="Port-based package manager for AryaLinux (BLFS and extra packages)."
+
+alps_banner() {
+  cat <<EOF
+${ALPS_NAME} (${ALPS_FULL_NAME}) ${ALPS_VERSION}
+Copyright (C) 2026 ${ALPS_AUTHOR} <${ALPS_AUTHOR_EMAIL}>
+
+${ALPS_DESCRIPTION}
+Builds and installs packages from port recipes (meta.yaml + build scripts),
+resolving dependencies in book order when cycles are present.
+
+EOF
+}
+
+alps_log() { printf '%s\n' "$*" >&2; }
+alps_die() { alps_log "error: $*"; exit 1; }
+
+alps_ensure_dirs() {
+  mkdir -p \
+    "$ALPS_STATE/installed" \
+    "$ALPS_STATE/packages" \
+    "${ALPS_WORK:-$ALPS_STATE/work}" \
+    "${ALPS_SOURCES:-$ALPS_STATE/sources}" \
+    "$ALPS_STATE/cache" \
+    "$ALPS_PORTS" \
+    "${ALPS_BOOTSCRIPTS%/*}" \
+    "${ALPS_SYSTEMD_UNITS%/*}"
+}
+
+# Default paths (overridable via env). Keep off the LFS /sources tree.
+: "${ALPS_SOURCES:=${ALPS_STATE}/sources}"
+: "${ALPS_WORK:=${ALPS_STATE}/work}"
+
+alps_repo_url() {
+  if [[ -f /etc/alps/repos.conf ]]; then
+    # shellcheck disable=SC1091
+    source /etc/alps/repos.conf
+  fi
+  printf '%s' "${ALPS_REPO_URL:-}"
+}
+
+alps_repo_git() {
+  if [[ -f /etc/alps/repos.conf ]]; then
+    # shellcheck disable=SC1091
+    source /etc/alps/repos.conf
+  fi
+  printf '%s' "${ALPS_REPO_GIT:-}"
+}
+
+alps_repo_branch() {
+  if [[ -f /etc/alps/repos.conf ]]; then
+    # shellcheck disable=SC1091
+    source /etc/alps/repos.conf
+  fi
+  printf '%s' "${ALPS_REPO_BRANCH:-main}"
+}
+
+alps_ports_subdir() {
+  # Relative path inside the git repo that holds port directories.
+  if [[ -f /etc/alps/repos.conf ]]; then
+    # shellcheck disable=SC1091
+    source /etc/alps/repos.conf
+  fi
+  printf '%s' "${ALPS_REPO_PORTS_SUBDIR:-ports}"
+}
+
+alps_self_git() {
+  if [[ -f /etc/alps/repos.conf ]]; then
+    # shellcheck disable=SC1091
+    source /etc/alps/repos.conf
+  fi
+  printf '%s' "${ALPS_SELF_GIT:-}"
+}
+
+alps_self_branch() {
+  if [[ -f /etc/alps/repos.conf ]]; then
+    # shellcheck disable=SC1091
+    source /etc/alps/repos.conf
+  fi
+  printf '%s' "${ALPS_SELF_BRANCH:-main}"
+}
+
+# --- Port discovery ---------------------------------------------------------
+
+alps_port_dir() {
+  local name="$1"
+  local p
+  for p in \
+    "${ALPS_PORTS}/${name}" \
+    "/usr/share/alps/ports/${name}"
+  do
+    if [[ -f "$p/meta.yaml" ]]; then
+      printf '%s' "$p"
+      return 0
+    fi
+  done
+  # Legacy single-file .port.sh
+  return 1
+}
+
+alps_port_archive() {
+  local name="$1"
+  local p
+  for p in \
+    "${ALPS_PORTS}/${name}.alps.port" \
+    "/usr/share/alps/ports/${name}.alps.port"
+  do
+    if [[ -f "$p" ]]; then
+      printf '%s' "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+alps_legacy_port_sh() {
+  local name="$1"
+  local p
+  for p in \
+    "${ALPS_PORTS}/${name}.port.sh" \
+    "${ALPS_PORTS}/${name}/port.sh" \
+    "/usr/share/alps/ports/${name}.port.sh"
+  do
+    if [[ -f "$p" ]]; then
+      printf '%s' "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+alps_sync_from_git() {
+  local remote="$1"
+  local branch="$2"
+  local subdir="$3"
+  local cache="${ALPS_STATE}/cache/ports-repo"
+
+  command -v git >/dev/null 2>&1 || alps_die "git is required for ALPS_REPO_GIT sync"
+
+  mkdir -p "${ALPS_STATE}/cache"
+  if [[ -d "$cache/.git" ]]; then
+    alps_log "updating ports repo ($remote @ $branch)"
+    git -C "$cache" remote set-url origin "$remote"
+    git -C "$cache" fetch --depth 1 origin "$branch" \
+      || git -C "$cache" fetch origin "$branch" \
+      || alps_die "git fetch failed"
+    git -C "$cache" checkout -B "$branch" "FETCH_HEAD" 2>/dev/null \
+      || git -C "$cache" checkout -B "$branch" "origin/$branch" \
+      || alps_die "git checkout failed"
+  else
+    alps_log "cloning ports repo ($remote @ $branch)"
+    rm -rf "$cache"
+    if ! git clone --depth 1 --branch "$branch" "$remote" "$cache"; then
+      # Empty remote / default branch mismatch
+      git clone "$remote" "$cache" || alps_die "git clone failed"
+      git -C "$cache" checkout -B "$branch" 2>/dev/null || true
+    fi
+  fi
+
+  local src="$cache/$subdir"
+  [[ -d "$src" ]] || alps_die "ports subdir missing in repo: $subdir"
+
+  mkdir -p "$ALPS_PORTS"
+  # Refresh recipes from the repo; keep unrelated local files.
+  local name
+  for name in "$src"/*; do
+    [[ -d "$name" ]] || continue
+    [[ -f "$name/meta.yaml" ]] || continue
+    rm -rf "${ALPS_PORTS}/$(basename "$name")"
+    cp -a "$name" "$ALPS_PORTS/"
+  done
+
+  if [[ -f "$cache/index.json" ]]; then
+    cp -a "$cache/index.json" "${ALPS_STATE}/cache/index.json"
+  fi
+
+  local count
+  count="$(find "$ALPS_PORTS" -mindepth 2 -maxdepth 2 -name meta.yaml 2>/dev/null | wc -l | tr -d ' ')"
+  alps_log "synced $count ports → $ALPS_PORTS"
+}
+
+alps_sync_from_http() {
+  local url="$1"
+  alps_log "fetching port index from $url"
+  local index="${ALPS_STATE}/cache/index.json"
+  mkdir -p "${ALPS_STATE}/cache"
+  if command -v wget >/dev/null 2>&1; then
+    wget -qO "$index" "$url" || alps_die "sync failed"
+  elif command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$url" -o "$index" || alps_die "sync failed"
+  else
+    alps_die "need wget or curl for HTTP alps sync"
+  fi
+
+  # Prefer git URL advertised by the index when present.
+  local git_url="" branch="" subdir="ports"
+  if command -v python3 >/dev/null 2>&1; then
+    eval "$(python3 - "$index" <<'PY'
+import json, shlex, sys
+data = json.load(open(sys.argv[1]))
+git = data.get("git") or ""
+branch = data.get("branch") or "main"
+subdir = data.get("ports_subdir") or "ports"
+print(f"git_url={shlex.quote(git)}")
+print(f"branch={shlex.quote(branch)}")
+print(f"subdir={shlex.quote(subdir)}")
+PY
+)"
+  fi
+  if [[ -n "$git_url" ]]; then
+    alps_sync_from_git "$git_url" "$branch" "$subdir"
+    return 0
+  fi
+
+  # Legacy: download missing *.alps.port archives next to the index.
+  local base="${url%/*}"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$index" "$ALPS_PORTS" "$base" <<'PY' || true
+import json, os, sys, urllib.request
+index, ports, base = sys.argv[1:4]
+data = json.load(open(index))
+os.makedirs(ports, exist_ok=True)
+for ent in data.get("ports") or []:
+    name = ent.get("name")
+    arch = ent.get("archive") or f"{name}.alps.port"
+    dest = os.path.join(ports, arch)
+    if os.path.exists(dest) or os.path.isdir(os.path.join(ports, name or "")):
+        continue
+    url = ent.get("url") or f"{base}/{arch}"
+    try:
+        urllib.request.urlretrieve(url, dest)
+        print(f"fetched {arch}", file=sys.stderr)
+    except Exception as e:
+        print(f"skip {arch}: {e}", file=sys.stderr)
+PY
+  fi
+  alps_log "sync ok → $index"
+}
+
+alps_sync() {
+  alps_ensure_dirs
+  # alps sync --self → update the package manager, not ports
+  if [[ "${1:-}" == "--self" || "${1:-}" == "alps" || "${1:-}" == "self" ]]; then
+    alps_self_update
+    return 0
+  fi
+  local git_url branch subdir url
+  git_url="$(alps_repo_git)"
+  branch="$(alps_repo_branch)"
+  subdir="$(alps_ports_subdir)"
+  url="$(alps_repo_url)"
+
+  if [[ -n "$git_url" ]]; then
+    alps_sync_from_git "$git_url" "$branch" "$subdir"
+    return 0
+  fi
+  if [[ -n "$url" ]]; then
+    alps_sync_from_http "$url"
+    return 0
+  fi
+
+  alps_log "no ALPS_REPO_GIT / ALPS_REPO_URL — indexing local ports only"
+  alps_log "ports dir: $ALPS_PORTS"
+}
+
+alps_self_update() {
+  # Pull ALPS sources from ALPS_SELF_GIT and install over /usr/{bin,lib}/alps.
+  alps_ensure_dirs
+  local remote branch cache
+  remote="$(alps_self_git)"
+  branch="$(alps_self_branch)"
+  [[ -n "$remote" ]] || alps_die "ALPS_SELF_GIT is not set in /etc/alps/repos.conf"
+
+  command -v git >/dev/null 2>&1 || alps_die "git is required for alps self-update"
+  if [[ "$(id -u)" -ne 0 ]]; then
+    alps_die "alps self-update must run as root"
+  fi
+
+  cache="${ALPS_STATE}/cache/alps-repo"
+  mkdir -p "${ALPS_STATE}/cache"
+  if [[ -d "$cache/.git" ]]; then
+    alps_log "updating ALPS ($remote @ $branch)"
+    git -C "$cache" remote set-url origin "$remote"
+    git -C "$cache" fetch --depth 1 origin "$branch" \
+      || git -C "$cache" fetch origin "$branch" \
+      || alps_die "git fetch failed"
+    git -C "$cache" checkout -B "$branch" "FETCH_HEAD" 2>/dev/null \
+      || git -C "$cache" checkout -B "$branch" "origin/$branch" \
+      || alps_die "git checkout failed"
+  else
+    alps_log "cloning ALPS ($remote @ $branch)"
+    rm -rf "$cache"
+    git clone --depth 1 --branch "$branch" "$remote" "$cache" \
+      || alps_die "git clone failed"
+  fi
+
+  [[ -f "$cache/bin/alps" && -f "$cache/lib/alps/core.sh" ]] \
+    || alps_die "ALPS repo missing bin/alps or lib/alps/core.sh"
+
+  install -dm755 /usr/bin /usr/lib/alps /etc/alps \
+    /var/lib/alps/ports /var/lib/alps/installed /var/lib/alps/packages \
+    /var/lib/alps/work /var/lib/alps/sources /var/lib/alps/cache \
+    /usr/share/alps/ports /usr/share/alps/bootscripts /usr/share/alps/systemd-units
+
+  install -vm755 "$cache/bin/alps" /usr/bin/alps
+  install -vm644 "$cache/lib/alps/core.sh" /usr/lib/alps/core.sh
+  if [[ -f "$cache/lib/alps/resolve_deps.py" ]]; then
+    install -vm644 "$cache/lib/alps/resolve_deps.py" /usr/lib/alps/resolve_deps.py
+    chmod 755 /usr/lib/alps/resolve_deps.py
+  fi
+
+  if [[ -f "$cache/etc/alps/repos.conf" ]]; then
+    install -vm644 "$cache/etc/alps/repos.conf" /etc/alps/repos.conf.dist
+    if [[ ! -f /etc/alps/repos.conf ]]; then
+      install -vm644 "$cache/etc/alps/repos.conf" /etc/alps/repos.conf
+    else
+      alps_log "kept existing /etc/alps/repos.conf (new defaults → repos.conf.dist)"
+    fi
+  fi
+
+  if [[ -d "$cache/share/alps/bootscripts" ]]; then
+    rm -rf /usr/share/alps/bootscripts
+    cp -a "$cache/share/alps/bootscripts" /usr/share/alps/bootscripts
+  fi
+  if [[ -d "$cache/share/alps/systemd-units" ]]; then
+    rm -rf /usr/share/alps/systemd-units
+    cp -a "$cache/share/alps/systemd-units" /usr/share/alps/systemd-units
+  fi
+
+  local ver
+  ver="$(awk -F= '/^ALPS_VERSION=/{gsub(/["'\'']/,"",$2); print $2; exit}' /usr/lib/alps/core.sh)"
+  alps_log "ALPS self-update complete → ${ver:-?} (/usr/bin/alps)"
+}
+
+alps_ensure_port_dir() {
+  local name="$1"
+  local dir archive
+  if dir="$(alps_port_dir "$name")"; then
+    printf '%s' "$dir"
+    return 0
+  fi
+  if archive="$(alps_port_archive "$name")"; then
+    mkdir -p "$ALPS_PORTS"
+    tar -xzf "$archive" -C "$ALPS_PORTS"
+    dir="$(alps_port_dir "$name")" || alps_die "archive $archive did not contain $name/meta.yaml"
+    printf '%s' "$dir"
+    return 0
+  fi
+  # Auto-pull once from the configured ports repo when a recipe is missing.
+  local git_url url
+  git_url="$(alps_repo_git)"
+  url="$(alps_repo_url)"
+  if [[ -n "$git_url" || -n "$url" ]]; then
+    alps_log "port $name not local — running alps sync"
+    alps_sync
+    if dir="$(alps_port_dir "$name")"; then
+      printf '%s' "$dir"
+      return 0
+    fi
+    if archive="$(alps_port_archive "$name")"; then
+      mkdir -p "$ALPS_PORTS"
+      tar -xzf "$archive" -C "$ALPS_PORTS"
+      dir="$(alps_port_dir "$name")" || alps_die "archive $archive did not contain $name/meta.yaml"
+      printf '%s' "$dir"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+alps_meta_get() {
+  # Usage: alps_meta_get <port_dir> <yaml_key>  (top-level scalar via crude parse)
+  local dir="$1" key="$2"
+  local meta="$dir/meta.yaml"
+  [[ -f "$meta" ]] || return 1
+  awk -v k="$key" '
+    $0 ~ "^"k":[[:space:]]*" {
+      sub("^[^:]+:[[:space:]]*", "", $0)
+      gsub(/["'\'']/, "", $0)
+      print $0
+      exit
+    }
+  ' "$meta"
+}
+
+alps_deps_list() {
+  # Print required + recommended deps, plus meta-package members (one per line)
+  local dir="$1"
+  local meta="$dir/meta.yaml"
+  [[ -f "$meta" ]] || return 0
+  awk '
+    BEGIN { inreq=0; inrec=0; inmem=0 }
+    /^depends:[[:space:]]*$/ { indeps=1; inmem=0; next }
+    /^members:[[:space:]]*$/ { inmem=1; indeps=0; inreq=0; inrec=0; next }
+    /^members:[[:space:]]*\[/ {
+      line=$0
+      sub(/.*\[/, "", line); sub(/\].*/, "", line)
+      n=split(line, a, /,/)
+      for (i=1;i<=n;i++) {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", a[i])
+        gsub(/["'\'']/, "", a[i])
+        if (a[i] != "") print a[i]
+      }
+      next
+    }
+    inmem && /^[^[:space:]#-]/ { inmem=0 }
+    inmem && /^[[:space:]]*-[[:space:]]+/ {
+      gsub(/^[[:space:]]*-[[:space:]]+/, "", $0)
+      gsub(/["'\'']/, "", $0)
+      if ($0 != "") print $0
+      next
+    }
+    indeps && /^[^[:space:]]/ { indeps=0; inreq=0; inrec=0 }
+    indeps && /^[[:space:]]+required:[[:space:]]*\[/ {
+      line=$0
+      sub(/.*\[/, "", line); sub(/\].*/, "", line)
+      n=split(line, a, /,/)
+      for (i=1;i<=n;i++) {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", a[i])
+        gsub(/["'\'']/, "", a[i])
+        if (a[i] != "") print a[i]
+      }
+      next
+    }
+    indeps && /^[[:space:]]+recommended:[[:space:]]*\[/ {
+      line=$0
+      sub(/.*\[/, "", line); sub(/\].*/, "", line)
+      n=split(line, a, /,/)
+      for (i=1;i<=n;i++) {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", a[i])
+        gsub(/["'\'']/, "", a[i])
+        if (a[i] != "") print a[i]
+      }
+      next
+    }
+    indeps && /^[[:space:]]+required:[[:space:]]*$/ { inreq=1; inrec=0; next }
+    indeps && /^[[:space:]]+recommended:[[:space:]]*$/ { inrec=1; inreq=0; next }
+    inreq && /^[[:space:]]+-[[:space:]]+/ {
+      gsub(/^[[:space:]]+-[[:space:]]+/, "", $0)
+      gsub(/["'\'']/, "", $0)
+      print $0
+      next
+    }
+    inrec && /^[[:space:]]+-[[:space:]]+/ {
+      gsub(/^[[:space:]]+-[[:space:]]+/, "", $0)
+      gsub(/["'\'']/, "", $0)
+      print $0
+      next
+    }
+    (inreq || inrec) && /^[[:space:]]+[a-z]/ { inreq=0; inrec=0 }
+  ' "$meta"
+}
+
+alps_is_meta() {
+  local dir="$1"
+  local kind
+  kind="$(alps_meta_get "$dir" page_kind || true)"
+  [[ "$kind" == "meta" ]]
+}
+
+alps_is_installed() {
+  [[ -f "${ALPS_STATE}/installed/${1}.meta" ]]
+}
+
+alps_installed_meta() {
+  printf '%s\n' "${ALPS_STATE}/installed/${1}.meta"
+}
+
+# --- Dependency resolution (toposort + cycle breaks via meta) ---------------
+
+alps_resolve_deps() {
+  local target="$1"
+  local resolver="${ALPS_ROOT}/resolve_deps.py"
+  local -a dirs=()
+  [[ -d "$ALPS_PORTS" ]] && dirs+=(--ports-dir "$ALPS_PORTS")
+  [[ -d /usr/share/alps/ports ]] && dirs+=(--ports-dir /usr/share/alps/ports)
+  # Builder / live tree may keep BLFS ports elsewhere.
+  if [[ -n "${ALPS_EXTRA_PORTS:-}" ]]; then
+    local p
+    IFS=':' read -r -a _extra <<< "$ALPS_EXTRA_PORTS"
+    for p in "${_extra[@]}"; do
+      [[ -d "$p" ]] && dirs+=(--ports-dir "$p")
+    done
+  fi
+  if [[ -x "$resolver" ]] || [[ -f "$resolver" ]]; then
+    python3 "$resolver" --warn "${dirs[@]}" "$target"
+    return
+  fi
+  # Fallback: old DFS (no cycle detection) if resolver missing.
+  alps_log "warning: resolve_deps.py missing — using legacy DFS"
+  local -A seen=()
+  local -a order=()
+  _alps_visit() {
+    local name="$1"
+    [[ -n "$name" ]] || return 0
+    if [[ -n "${seen[$name]:-}" ]]; then
+      return 0
+    fi
+    seen["$name"]=1
+    local dir
+    if ! dir="$(alps_ensure_port_dir "$name" 2>/dev/null)"; then
+      if alps_is_installed "$name"; then
+        return 0
+      fi
+      alps_die "no port for dependency: $name"
+    fi
+    local dep
+    while IFS= read -r dep; do
+      [[ -z "$dep" ]] && continue
+      _alps_visit "$dep"
+    done < <(alps_deps_list "$dir")
+    order+=("$name")
+  }
+  _alps_visit "$target"
+  printf '%s\n' "${order[@]}"
+}
+
+alps_plan() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || alps_die "usage: alps plan <name>"
+  alps_ensure_dirs
+  local -a plan=()
+  mapfile -t plan < <(alps_resolve_deps "$name")
+  printf '%s\n' "${plan[*]}"
+}
+
+# --- Source fetch -----------------------------------------------------------
+
+alps_download() {
+  local url="$1" dest="$2"
+  local tmp="${dest}.partial"
+  mkdir -p "$(dirname "$dest")"
+  # Prefer primary GNU FTP — ftpmirror.gnu.org often returns 502.
+  # ftpmirror paths omit /gnu/; ftp.gnu.org requires it.
+  case "$url" in
+    *ftpmirror.gnu.org/*)
+      url="${url/ftpmirror.gnu.org\//ftp.gnu.org/gnu/}"
+      ;;
+    *ftp.gnu.org/*)
+      if [[ "$url" != *ftp.gnu.org/gnu/* ]]; then
+        url="${url/ftp.gnu.org\//ftp.gnu.org/gnu/}"
+      fi
+      ;;
+  esac
+  alps_log "fetching $(basename "$dest")"
+  # --no-check-certificate / --insecure: make-ca may not be installed yet.
+  if command -v wget >/dev/null 2>&1; then
+    wget -c --no-check-certificate -O "$tmp" "$url" || {
+      rm -f "$tmp"
+      alps_die "wget failed: $url"
+    }
+  elif command -v curl >/dev/null 2>&1; then
+    curl -fL --insecure -o "$tmp" "$url" || {
+      rm -f "$tmp"
+      alps_die "curl failed: $url"
+    }
+  else
+    alps_die "need wget or curl to download $url (install extras-wget stack)"
+  fi
+  mv -f "$tmp" "$dest"
+}
+
+alps_verify_md5() {
+  local file="$1" expect="$2"
+  [[ -n "$expect" && -f "$file" ]] || return 0
+  if ! command -v md5sum >/dev/null 2>&1; then
+    return 0
+  fi
+  local got
+  got="$(md5sum "$file" | awk '{print $1}')"
+  if [[ "$got" != "$expect" ]]; then
+    alps_die "md5 mismatch for $(basename "$file"): got $got want $expect"
+  fi
+}
+
+alps_ensure_sources() {
+  # Download tarball (+ patches) listed in meta.yaml into $ALPS_SOURCES
+  # (/var/lib/alps/sources by default — not LFS /sources).
+  local dir="$1"
+  local meta="$dir/meta.yaml"
+  [[ -f "$meta" ]] || return 0
+
+  export ALPS_SOURCES="${ALPS_SOURCES:-${ALPS_STATE}/sources}"
+  mkdir -p "$ALPS_SOURCES"
+
+  local tarball url md5
+  tarball="$(alps_meta_get "$dir" tarball || true)"
+  url="$(alps_meta_get "$dir" url || true)"
+  md5="$(alps_meta_get "$dir" md5 || true)"
+
+  if [[ -n "$tarball" ]]; then
+    local dest="$ALPS_SOURCES/$tarball"
+    if [[ ! -f "$dest" ]]; then
+      # Reuse a tarball already fetched into LFS /sources without writing there.
+      if [[ -f "/sources/$tarball" ]]; then
+        alps_log "linking /sources/$tarball → $dest"
+        ln -f "/sources/$tarball" "$dest" 2>/dev/null || cp -a "/sources/$tarball" "$dest"
+      else
+        [[ -n "$url" ]] || alps_die "missing $dest and no url in $meta"
+        alps_download "$url" "$dest"
+      fi
+    else
+      alps_log "using existing $dest"
+    fi
+    alps_verify_md5 "$dest" "$md5"
+  fi
+
+  # patches:
+  # - label: …
+  #   url: https://…
+  #   filename: foo.patch
+  local patch_url="" patch_file=""
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^[[:space:]]*url:[[:space:]]*(.*)$ ]]; then
+      patch_url="${BASH_REMATCH[1]}"
+      patch_url="${patch_url%\"}"
+      patch_url="${patch_url#\"}"
+      patch_url="${patch_url%\'}"
+      patch_url="${patch_url#\'}"
+    elif [[ "$line" =~ ^[[:space:]]*filename:[[:space:]]*(.*)$ ]]; then
+      patch_file="${BASH_REMATCH[1]}"
+      patch_file="${patch_file%\"}"
+      patch_file="${patch_file#\"}"
+      patch_file="${patch_file%\'}"
+      patch_file="${patch_file#\'}"
+      if [[ -n "$patch_url" && -n "$patch_file" ]]; then
+        if [[ ! -f "$ALPS_SOURCES/$patch_file" ]]; then
+          if [[ -f "/sources/$patch_file" ]]; then
+            ln -f "/sources/$patch_file" "$ALPS_SOURCES/$patch_file" 2>/dev/null \
+              || cp -a "/sources/$patch_file" "$ALPS_SOURCES/$patch_file"
+          else
+            alps_download "$patch_url" "$ALPS_SOURCES/$patch_file"
+          fi
+        fi
+      fi
+      patch_url=""
+      patch_file=""
+    fi
+  done < <(awk '
+    /^patches:[[:space:]]*$/ {inp=1; next}
+    inp && /^[^[:space:]#-]/ {exit}
+    inp {print}
+  ' "$meta")
+}
+
+alps_fetch() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || alps_die "usage: alps fetch <name>"
+  local dir
+  dir="$(alps_ensure_port_dir "$name")"
+  alps_ensure_sources "$dir"
+  alps_log "sources ready for $name in $ALPS_SOURCES"
+}
+
+# --- Build / install --------------------------------------------------------
+
+alps_run_script() {
+  local script="$1"
+  shift || true
+  [[ -f "$script" ]] || return 0
+  bash "$script" "$@"
+}
+
+alps_run_build() {
+  local name="$1"
+  local dir="$2"
+  local version tarball
+  version="$(alps_meta_get "$dir" version || true)"
+  version="${version:-0}"
+  tarball="$(alps_meta_get "$dir" tarball || true)"
+
+  export ALPS_NAME="$name"
+  export ALPS_VERSION="$version"
+  export ALPS_TARBALL="$tarball"
+  export ALPS_SOURCES="${ALPS_SOURCES:-${ALPS_STATE}/sources}"
+  # Parent work dir; port build.sh unpacks into $ALPS_WORK/$ALPS_NAME
+  export ALPS_WORK="${ALPS_WORK:-${ALPS_STATE}/work}"
+  export ALPS_BOOTSCRIPTS="${ALPS_BOOTSCRIPTS:-/usr/share/alps/bootscripts}"
+  export ALPS_SYSTEMD_UNITS="${ALPS_SYSTEMD_UNITS:-/usr/share/alps/systemd-units}"
+  export ALPS_JOBS="${ALPS_JOBS:-$(nproc 2>/dev/null || echo 1)}"
+  export LFS="${LFS:-/}"
+  # Do not point LFS_* at /sources — keep ALPS builds self-contained.
+  export LFS_SOURCES="$ALPS_SOURCES"
+  export LFS_WORK="$ALPS_WORK"
+  export LFS_JOBS="$ALPS_JOBS"
+
+  alps_ensure_sources "$dir"
+
+  rm -rf "$ALPS_WORK/$name"
+  mkdir -p "$ALPS_WORK"
+
+  alps_log "building $name $version (BLFS commands → live system)"
+  alps_run_script "$dir/build.sh"
+}
+
+alps_record_install() {
+  local name="$1"
+  local dir="$2"
+  local version depends_line
+  version="$(alps_meta_get "$dir" version || echo 0)"
+  depends_line="$(alps_deps_list "$dir" | paste -sd, - || true)"
+  cat > "$(alps_installed_meta "$name")" <<EOF
+name=$name
+version=$version
+port_dir=$dir
+depends=$depends_line
+page_kind=$(alps_meta_get "$dir" page_kind || true)
+section=$(alps_meta_get "$dir" section || true)
+installed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+EOF
+}
+
+alps_install_one() {
+  local name="$1"
+  local reinstall="${2:-0}"
+
+  if alps_is_installed "$name" && [[ "$reinstall" != "1" ]]; then
+    alps_log "skip $name (already installed)"
+    return 0
+  fi
+
+  # Legacy .port.sh path
+  local legacy
+  if ! alps_ensure_port_dir "$name" >/dev/null 2>&1; then
+    if legacy="$(alps_legacy_port_sh "$name")"; then
+      alps_log "installing legacy port $legacy"
+      export LFS="${LFS:-/}"
+      export LFS_SOURCES="${ALPS_SOURCES:-${ALPS_STATE}/sources}"
+      export LFS_WORK="${ALPS_WORK:-${ALPS_STATE}/work}"
+      export LFS_JOBS="${ALPS_JOBS:-$(nproc 2>/dev/null || echo 1)}"
+      mkdir -p "$LFS_SOURCES" "$LFS_WORK"
+      bash "$legacy"
+      cat > "$(alps_installed_meta "$name")" <<EOF
+name=$name
+version=unknown
+port=$legacy
+installed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+legacy=1
+EOF
+      return 0
+    fi
+    alps_die "no port for $name (try: alps sync)"
+  fi
+
+  local dir
+  dir="$(alps_ensure_port_dir "$name")"
+
+  export ALPS_NAME="$name"
+  export ALPS_VERSION="$(alps_meta_get "$dir" version || true)"
+  export ALPS_SOURCES="${ALPS_SOURCES:-${ALPS_STATE}/sources}"
+  export ALPS_WORK="${ALPS_WORK:-${ALPS_STATE}/work}"
+  export ALPS_BOOTSCRIPTS="${ALPS_BOOTSCRIPTS:-/usr/share/alps/bootscripts}"
+  export ALPS_SYSTEMD_UNITS="${ALPS_SYSTEMD_UNITS:-/usr/share/alps/systemd-units}"
+  export ALPS_JOBS="${ALPS_JOBS:-$(nproc 2>/dev/null || echo 1)}"
+  mkdir -p "$ALPS_SOURCES" "$ALPS_WORK"
+  alps_run_script "$dir/preinstall.sh"
+  if alps_is_meta "$dir"; then
+    alps_log "$name is a meta-package (members already installed via deps)"
+  else
+    alps_run_build "$name" "$dir"
+  fi
+  alps_run_script "$dir/postinstall.sh"
+  alps_record_install "$name" "$dir"
+  alps_log "installed $name ${ALPS_VERSION}"
+}
+
+alps_confirm() {
+  # Ask yes/no on a TTY; returns 0 for yes. Non-interactive → deny unless ALPS_ASSUME_YES=1.
+  local prompt="${1:-Continue?}"
+  local reply
+  if [[ "${ALPS_ASSUME_YES:-0}" == "1" ]]; then
+    return 0
+  fi
+  if [[ ! -t 0 ]]; then
+    alps_log "error: non-interactive session — pass -y/--yes to confirm"
+    return 1
+  fi
+  printf '%s [y/N] ' "$prompt" >&2
+  read -r reply || return 1
+  case "$reply" in
+    y|Y|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+alps_install() {
+  local name="${1:-}"
+  local force=0
+  local assume_yes=0
+  shift || true
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --reinstall) force=1 ;;
+      -y|--yes) assume_yes=1 ;;
+      *) alps_die "usage: alps install <name> [--reinstall] [-y|--yes]" ;;
+    esac
+    shift
+  done
+  [[ -n "$name" ]] || alps_die "usage: alps install <name> [--reinstall] [-y|--yes]"
+  alps_ensure_dirs
+
+  local -a plan=()
+  mapfile -t plan < <(alps_resolve_deps "$name")
+  [[ ${#plan[@]} -gt 0 ]] || alps_die "empty install plan for $name"
+
+  local -a to_build=() already=()
+  local pkg
+  for pkg in "${plan[@]}"; do
+    if alps_is_installed "$pkg" && [[ "$force" != "1" ]]; then
+      already+=("$pkg")
+    else
+      to_build+=("$pkg")
+    fi
+  done
+
+  alps_log "Install plan (${#plan[@]} packages):"
+  alps_log "${plan[*]}"
+  if [[ ${#already[@]} -gt 0 && "$force" != "1" ]]; then
+    alps_log "Already installed (will skip): ${already[*]}"
+  fi
+
+  if [[ ${#to_build[@]} -eq 0 ]]; then
+    alps_log "Nothing to do — all packages already installed (use --reinstall to force)"
+    return 0
+  fi
+
+  alps_log "Will download (if needed) and build: ${to_build[*]}"
+  if [[ "$assume_yes" != "1" ]]; then
+    ALPS_ASSUME_YES=0
+    if ! alps_confirm "Proceed with download and install?"; then
+      alps_log "Aborted."
+      return 1
+    fi
+  else
+    alps_log "Confirmed via --yes."
+  fi
+
+  for pkg in "${plan[@]}"; do
+    alps_install_one "$pkg" "$force"
+  done
+}
+
+alps_remove() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || alps_die "usage: alps remove <name>"
+  local meta
+  meta="$(alps_installed_meta "$name")"
+  [[ -f "$meta" ]] || alps_die "$name is not installed"
+  rm -f "$meta" "${ALPS_STATE}/installed/${name}.files"
+  alps_log "removed metadata for $name (files not auto-purged; install was live BLFS commands)"
+}
+
+alps_search() {
+  local q="${1:-}"
+  alps_ensure_dirs
+  {
+    find "$ALPS_PORTS" /usr/share/alps/ports -name 'meta.yaml' 2>/dev/null \
+      | while read -r m; do basename "$(dirname "$m")"; done
+    find "$ALPS_PORTS" /usr/share/alps/ports -name '*.alps.port' 2>/dev/null \
+      | sed 's|.*/||; s/\.alps\.port$//'
+    find "$ALPS_PORTS" /usr/share/alps/ports -name '*.port.sh' 2>/dev/null \
+      | sed 's|.*/||; s/\.port\.sh$//'
+  } | sort -u | grep -i "$q" || true
+}
+
+alps_list() {
+  alps_ensure_dirs
+  local f
+  for f in "${ALPS_STATE}/installed/"*.meta; do
+    [[ -f "$f" ]] || continue
+    local name version when
+    name="$(basename "$f" .meta)"
+    version="$(awk -F= '/^version=/{print $2; exit}' "$f")"
+    when="$(awk -F= '/^installed_at=/{print $2; exit}' "$f")"
+    printf '%-24s %-16s %s\n' "$name" "${version:-?}" "${when:-}"
+  done
+}
+
+alps_info() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || alps_die "usage: alps info <name>"
+  local meta
+  meta="$(alps_installed_meta "$name")"
+  if [[ -f "$meta" ]]; then
+    echo "status=installed"
+    cat "$meta"
+    return 0
+  fi
+  local dir
+  if dir="$(alps_ensure_port_dir "$name")"; then
+    echo "status=available"
+    echo "port_dir=$dir"
+    cat "$dir/meta.yaml"
+    return 0
+  fi
+  local legacy
+  if legacy="$(alps_legacy_port_sh "$name")"; then
+    echo "status=available"
+    echo "port=$legacy"
+    echo "legacy=1"
+    return 0
+  fi
+  alps_die "unknown package: $name"
+}
+
+alps_bootscript() {
+  local target="${1:-}"
+  [[ -n "$target" ]] || alps_die "usage: alps bootscript install-<name> | <name>"
+  local tree="${ALPS_BOOTSCRIPTS:-/usr/share/alps/bootscripts}"
+  [[ -d "$tree" ]] || alps_die "bootscripts not found at $tree"
+  case "$target" in
+    install-*)
+      make -C "$tree" "$target"
+      ;;
+    *)
+      make -C "$tree" "install-$target"
+      ;;
+  esac
+}
+
+alps_unit() {
+  local target="${1:-}"
+  [[ -n "$target" ]] || alps_die "usage: alps unit install-<name> | <name>"
+  local tree="${ALPS_SYSTEMD_UNITS:-/usr/share/alps/systemd-units}"
+  [[ -d "$tree" ]] || alps_die "systemd units not found at $tree"
+  [[ -f "$tree/Makefile" ]] || alps_die "systemd units Makefile missing at $tree"
+  case "$target" in
+    install-*)
+      make -C "$tree" "$target"
+      ;;
+    *)
+      make -C "$tree" "install-$target"
+      ;;
+  esac
+}
+
+alps_run_port() {
+  local script="$1"
+  [[ -f "$script" ]] || alps_die "port not found: $script"
+  alps_log "running port $script"
+  export LFS="${LFS:-/}"
+  export LFS_SOURCES="${ALPS_SOURCES:-${ALPS_STATE}/sources}"
+  export LFS_WORK="${ALPS_WORK:-${ALPS_STATE}/work}"
+  export LFS_JOBS="${ALPS_JOBS:-$(nproc 2>/dev/null || echo 1)}"
+  mkdir -p "$LFS_SOURCES" "$LFS_WORK"
+  bash "$script"
+}
