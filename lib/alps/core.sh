@@ -980,9 +980,8 @@ alps_install() {
   alps_log "Estimated time:   $(alps_format_sbu "$sbu_total")"
   alps_log "Estimated size:   $(alps_format_mb "$mb_total") (installed, from port metadata)"
 
-  if [[ "$verbose" == "1" ]]; then
-    alps_log "Will download (if needed) and build: ${to_build[*]}"
-  fi
+  alps_log "Will download (if needed) and build:"
+  alps_log "  ${to_build[*]}"
   if [[ "$assume_yes" != "1" ]]; then
     ALPS_ASSUME_YES=0
     if ! alps_confirm "Proceed with download and install?"; then

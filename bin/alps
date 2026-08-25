@@ -23,7 +23,7 @@ alps_usage() {
 Usage:
   alps install <name> [--reinstall] [-y|--yes] [-v|--verbose]
       Show size/SBU estimate, ask for confirmation, then fetch/build
-      (-y skips prompt; -v shows full plan and cycle/ignore warnings)
+      (-y skips prompt; -v shows full resolve plan and cycle/ignore warnings)
   alps fetch <name>
       Download tarball/patches into /var/lib/alps/sources (not LFS /sources)
   alps plan <name>
