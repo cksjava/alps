@@ -2,7 +2,7 @@
 
 ALPS_NAME="ALPS"
 ALPS_FULL_NAME="AryaLinux Package System"
-ALPS_VERSION="0.2.3"
+ALPS_VERSION="0.2.5"
 ALPS_AUTHOR="Chandrakant Singh"
 ALPS_AUTHOR_EMAIL="cks3383@gmail.com"
 ALPS_DESCRIPTION="Port-based package manager for AryaLinux (BLFS and extra packages)."
@@ -270,8 +270,29 @@ alps_sync() {
   alps_log "ports dir: $ALPS_PORTS"
 }
 
+# Install src → dest by writing a sibling tempfile then renaming (atomic replace).
+# Truncating a live /usr/bin/alps with install(1) can break the running process
+# when bash continues reading the script after self-update returns.
+alps_atomic_install() {
+  local mode="$1" src="$2" dest="$3"
+  local dir tmp
+  dir="$(dirname "$dest")"
+  mkdir -p "$dir"
+  tmp="${dest}.alps-new.$$"
+  if ! install -m"$mode" "$src" "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! mv -f "$tmp" "$dest"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  return 0
+}
+
 alps_self_update() {
   # Pull ALPS sources from ALPS_SELF_GIT and install over /usr/{bin,lib}/alps.
+  # Must not truncate the running /usr/bin/alps inode — use atomic replace + exit.
   alps_ensure_dirs
   local remote branch cache
   remote="$(alps_self_git)"
@@ -309,17 +330,22 @@ alps_self_update() {
     /var/lib/alps/work /var/lib/alps/sources /var/lib/alps/cache \
     /usr/share/alps/ports /usr/share/alps/bootscripts /usr/share/alps/systemd-units
 
-  install -vm755 "$cache/bin/alps" /usr/bin/alps
-  install -vm644 "$cache/lib/alps/core.sh" /usr/lib/alps/core.sh
+  # Replace libs first (already sourced into this shell), then the driver script.
+  alps_atomic_install 644 "$cache/lib/alps/core.sh" /usr/lib/alps/core.sh \
+    || alps_die "failed to install core.sh"
   if [[ -f "$cache/lib/alps/resolve_deps.py" ]]; then
-    install -vm644 "$cache/lib/alps/resolve_deps.py" /usr/lib/alps/resolve_deps.py
-    chmod 755 /usr/lib/alps/resolve_deps.py
+    alps_atomic_install 755 "$cache/lib/alps/resolve_deps.py" /usr/lib/alps/resolve_deps.py \
+      || alps_die "failed to install resolve_deps.py"
   fi
+  alps_atomic_install 755 "$cache/bin/alps" /usr/bin/alps \
+    || alps_die "failed to install /usr/bin/alps"
 
   if [[ -f "$cache/etc/alps/repos.conf" ]]; then
-    install -vm644 "$cache/etc/alps/repos.conf" /etc/alps/repos.conf.dist
+    alps_atomic_install 644 "$cache/etc/alps/repos.conf" /etc/alps/repos.conf.dist \
+      || alps_die "failed to install repos.conf.dist"
     if [[ ! -f /etc/alps/repos.conf ]]; then
-      install -vm644 "$cache/etc/alps/repos.conf" /etc/alps/repos.conf
+      alps_atomic_install 644 "$cache/etc/alps/repos.conf" /etc/alps/repos.conf \
+        || alps_die "failed to install repos.conf"
     else
       alps_log "kept existing /etc/alps/repos.conf (new defaults → repos.conf.dist)"
     fi
@@ -337,6 +363,9 @@ alps_self_update() {
   local ver
   ver="$(awk -F= '/^ALPS_VERSION=/{gsub(/["'\'']/,"",$2); print $2; exit}' /usr/lib/alps/core.sh)"
   alps_log "ALPS self-update complete → ${ver:-?} (/usr/bin/alps)"
+  # Do not return into /usr/bin/alps — even with atomic replace, exiting avoids
+  # any further reads of the driver script from this process.
+  exit 0
 }
 
 alps_ensure_port_dir() {
@@ -477,6 +506,7 @@ alps_installed_meta() {
 
 alps_resolve_deps() {
   local target="$1"
+  local warn="${2:-0}"
   local resolver="${ALPS_ROOT}/resolve_deps.py"
   local -a dirs=()
   [[ -d "$ALPS_PORTS" ]] && dirs+=(--ports-dir "$ALPS_PORTS")
@@ -490,7 +520,11 @@ alps_resolve_deps() {
     done
   fi
   if [[ -x "$resolver" ]] || [[ -f "$resolver" ]]; then
-    python3 "$resolver" --warn "${dirs[@]}" "$target"
+    if [[ "$warn" == "1" ]]; then
+      python3 "$resolver" --warn "${dirs[@]}" "$target"
+    else
+      python3 "$resolver" "${dirs[@]}" "$target"
+    fi
     return
   fi
   # Fallback: old DFS (no cycle detection) if resolver missing.
@@ -790,24 +824,128 @@ alps_confirm() {
   esac
 }
 
+# Parse BLFS-style ``sbu:`` text → numeric SBU (first / "less than" figure).
+alps_sbu_value() {
+  local raw="${1:-}"
+  printf '%s\n' "$raw" | awk '
+    BEGIN { IGNORECASE = 1 }
+    {
+      line = $0
+      if (match(line, /less[[:space:]]+than[[:space:]]+[0-9]+([.][0-9]+)?/)) {
+        frag = substr(line, RSTART, RLENGTH)
+        if (match(frag, /[0-9]+([.][0-9]+)?/)) {
+          print substr(frag, RSTART, RLENGTH) + 0
+          exit
+        }
+      }
+      if (match(line, /[0-9]+([.][0-9]+)?[[:space:]]*SBU/)) {
+        frag = substr(line, RSTART, RLENGTH)
+        if (match(frag, /[0-9]+([.][0-9]+)?/)) {
+          print substr(frag, RSTART, RLENGTH) + 0
+          exit
+        }
+      }
+      print 0
+      exit
+    }
+  '
+}
+
+# Parse BLFS-style ``disk_space:`` → megabytes. Prefer "N UNIT installed".
+alps_disk_mb_value() {
+  local raw="${1:-}"
+  printf '%s\n' "$raw" | awk '
+    BEGIN { IGNORECASE = 1 }
+    function to_mb(n, u,   uu) {
+      uu = toupper(u)
+      if (uu == "GB") return n * 1024
+      if (uu == "KB") return n / 1024
+      return n
+    }
+    {
+      line = $0
+      if (match(line, /[0-9]+([.][0-9]+)?[[:space:]]*(GB|MB|KB)[[:space:]]+installed/)) {
+        frag = substr(line, RSTART, RLENGTH)
+        if (match(frag, /[0-9]+([.][0-9]+)?/)) {
+          n = substr(frag, RSTART, RLENGTH) + 0
+          if (match(frag, /(GB|MB|KB)/)) {
+            print to_mb(n, substr(frag, RSTART, RLENGTH))
+            exit
+          }
+        }
+      }
+      if (match(line, /[0-9]+([.][0-9]+)?[[:space:]]*(GB|MB|KB)/)) {
+        frag = substr(line, RSTART, RLENGTH)
+        if (match(frag, /[0-9]+([.][0-9]+)?/)) {
+          n = substr(frag, RSTART, RLENGTH) + 0
+          if (match(frag, /(GB|MB|KB)/)) {
+            print to_mb(n, substr(frag, RSTART, RLENGTH))
+            exit
+          }
+        }
+      }
+      print 0
+      exit
+    }
+  '
+}
+
+alps_format_mb() {
+  local mb="${1:-0}"
+  awk -v mb="$mb" 'BEGIN {
+    if (mb >= 1024) printf "%.1f GB", mb / 1024
+    else if (mb >= 1) printf "%.0f MB", mb
+    else if (mb > 0) printf "%.1f MB", mb
+    else printf "unknown"
+  }'
+}
+
+alps_format_sbu() {
+  local sbu="${1:-0}"
+  awk -v s="$sbu" 'BEGIN {
+    if (s <= 0) printf "unknown"
+    else if (s < 0.1) printf "< 0.1 SBU"
+    else printf "%.1f SBU", s
+  }'
+}
+
+# Sum sbu + install size for a list of package names (stdout: "sbu mb").
+alps_estimate_totals() {
+  local sbu_sum=0 mb_sum=0
+  local pkg dir raw_sbu raw_disk v
+  for pkg in "$@"; do
+    dir="$(alps_port_dir "$pkg" 2>/dev/null || true)"
+    [[ -n "$dir" ]] || continue
+    raw_sbu="$(alps_meta_get "$dir" sbu 2>/dev/null || true)"
+    raw_disk="$(alps_meta_get "$dir" disk_space 2>/dev/null || true)"
+    v="$(alps_sbu_value "$raw_sbu")"
+    sbu_sum="$(awk -v a="$sbu_sum" -v b="$v" 'BEGIN { printf "%.6f", a + b }')"
+    v="$(alps_disk_mb_value "$raw_disk")"
+    mb_sum="$(awk -v a="$mb_sum" -v b="$v" 'BEGIN { printf "%.6f", a + b }')"
+  done
+  printf '%s %s\n' "$sbu_sum" "$mb_sum"
+}
+
 alps_install() {
   local name="${1:-}"
   local force=0
   local assume_yes=0
+  local verbose=0
   shift || true
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --reinstall) force=1 ;;
       -y|--yes) assume_yes=1 ;;
-      *) alps_die "usage: alps install <name> [--reinstall] [-y|--yes]" ;;
+      -v|--verbose) verbose=1 ;;
+      *) alps_die "usage: alps install <name> [--reinstall] [-y|--yes] [-v|--verbose]" ;;
     esac
     shift
   done
-  [[ -n "$name" ]] || alps_die "usage: alps install <name> [--reinstall] [-y|--yes]"
+  [[ -n "$name" ]] || alps_die "usage: alps install <name> [--reinstall] [-y|--yes] [-v|--verbose]"
   alps_ensure_dirs
 
   local -a plan=()
-  mapfile -t plan < <(alps_resolve_deps "$name")
+  mapfile -t plan < <(alps_resolve_deps "$name" "$verbose")
   [[ ${#plan[@]} -gt 0 ]] || alps_die "empty install plan for $name"
 
   local -a to_build=() already=()
@@ -820,10 +958,14 @@ alps_install() {
     fi
   done
 
-  alps_log "Install plan (${#plan[@]} packages):"
-  alps_log "${plan[*]}"
-  if [[ ${#already[@]} -gt 0 && "$force" != "1" ]]; then
-    alps_log "Already installed (will skip): ${already[*]}"
+  if [[ "$verbose" == "1" ]]; then
+    alps_log "Install plan (${#plan[@]} packages):"
+    alps_log "${plan[*]}"
+    if [[ ${#already[@]} -gt 0 && "$force" != "1" ]]; then
+      alps_log "Already installed (will skip): ${already[*]}"
+    fi
+  else
+    alps_log "Packages in plan: ${#plan[@]} (${#already[@]} already installed, ${#to_build[@]} to build)"
   fi
 
   if [[ ${#to_build[@]} -eq 0 ]]; then
@@ -831,7 +973,16 @@ alps_install() {
     return 0
   fi
 
-  alps_log "Will download (if needed) and build: ${to_build[*]}"
+  local totals sbu_total mb_total
+  totals="$(alps_estimate_totals "${to_build[@]}")"
+  sbu_total="${totals%% *}"
+  mb_total="${totals##* }"
+  alps_log "Estimated time:   $(alps_format_sbu "$sbu_total")"
+  alps_log "Estimated size:   $(alps_format_mb "$mb_total") (installed, from port metadata)"
+
+  if [[ "$verbose" == "1" ]]; then
+    alps_log "Will download (if needed) and build: ${to_build[*]}"
+  fi
   if [[ "$assume_yes" != "1" ]]; then
     ALPS_ASSUME_YES=0
     if ! alps_confirm "Proceed with download and install?"; then

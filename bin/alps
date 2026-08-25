@@ -21,8 +21,9 @@ alps_usage() {
   alps_banner
   cat <<EOF
 Usage:
-  alps install <name> [--reinstall] [-y|--yes]
-      Show install plan, ask for confirmation, then fetch/build (use -y to skip prompt)
+  alps install <name> [--reinstall] [-y|--yes] [-v|--verbose]
+      Show size/SBU estimate, ask for confirmation, then fetch/build
+      (-y skips prompt; -v shows full plan and cycle/ignore warnings)
   alps fetch <name>
       Download tarball/patches into /var/lib/alps/sources (not LFS /sources)
   alps plan <name>
@@ -85,6 +86,7 @@ case "$cmd" in
         ;;
       self-update|update-self|selfupdate)
         alps_self_update "$@"
+        exit 0
         ;;
       search)
         alps_search "$@"
