@@ -2,7 +2,7 @@
 
 ALPS_NAME="ALPS"
 ALPS_FULL_NAME="AryaLinux Package System"
-ALPS_VERSION="0.2.5"
+ALPS_VERSION="0.2.6"
 ALPS_AUTHOR="Chandrakant Singh"
 ALPS_AUTHOR_EMAIL="cks3383@gmail.com"
 ALPS_DESCRIPTION="Port-based package manager for AryaLinux (BLFS and extra packages)."
@@ -684,6 +684,23 @@ alps_ensure_sources() {
   ' "$meta")
 }
 
+# Space-separated extra download filenames from meta.yaml patches: (for ../ staging).
+alps_patch_files() {
+  local dir="$1"
+  local meta="$dir/meta.yaml"
+  [[ -f "$meta" ]] || return 0
+  awk '
+    /^patches:[[:space:]]*$/ {inp=1; next}
+    inp && /^[^[:space:]#-]/ {exit}
+    inp && /^[[:space:]]*filename:[[:space:]]*/ {
+      sub(/^[[:space:]]*filename:[[:space:]]*/, "", $0)
+      gsub(/["'\'']/, "", $0)
+      gsub(/[[:space:]]+$/, "", $0)
+      if ($0 != "") print $0
+    }
+  ' "$meta" | paste -sd' ' -
+}
+
 alps_fetch() {
   local name="${1:-}"
   [[ -n "$name" ]] || alps_die "usage: alps fetch <name>"
@@ -719,6 +736,9 @@ alps_run_build() {
   export ALPS_BOOTSCRIPTS="${ALPS_BOOTSCRIPTS:-/usr/share/alps/bootscripts}"
   export ALPS_SYSTEMD_UNITS="${ALPS_SYSTEMD_UNITS:-/usr/share/alps/systemd-units}"
   export ALPS_JOBS="${ALPS_JOBS:-$(nproc 2>/dev/null || echo 1)}"
+  # Patches / extra downloads staged beside extracted source (BLFS ../file).
+  export ALPS_PATCH_FILES
+  ALPS_PATCH_FILES="$(alps_patch_files "$dir")"
   export LFS="${LFS:-/}"
   # Do not point LFS_* at /sources — keep ALPS builds self-contained.
   export LFS_SOURCES="$ALPS_SOURCES"
