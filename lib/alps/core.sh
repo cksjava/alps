@@ -2,7 +2,7 @@
 
 ALPS_NAME="ALPS"
 ALPS_FULL_NAME="AryaLinux Package System"
-ALPS_VERSION="0.2.11"
+ALPS_VERSION="0.2.12"
 ALPS_AUTHOR="Chandrakant Singh"
 ALPS_AUTHOR_EMAIL="cks3383@gmail.com"
 ALPS_DESCRIPTION="Port-based package manager for AryaLinux (BLFS and extra packages)."
@@ -723,42 +723,46 @@ alps_fetch() {
 
 # Non-interactive builds do not run a login shell, so /etc/profile.d (rustc,
 # extrapaths, …) is never applied. Define BLFS path helpers and source them.
+#
+# Always override pathremove/pathprepend: login shells export the BLFS versions
+# via export -f, and those use ``local NEWPATH`` without init — under ALPS
+# ``set -u`` that becomes ``NEWPATH: unbound variable`` (often reported as
+# ``environment: line 10``).
 alps_export_login_env() {
-  if ! declare -F pathprepend >/dev/null 2>&1; then
-    # Same helpers as BLFS /etc/profile (needed before sourcing profile.d).
-    pathremove() {
-      local IFS=':'
-      local NEWPATH="" DIR
-      local PATHVARIABLE=${2:-PATH}
-      # shellcheck disable=SC2086,SC2206
-      for DIR in ${!PATHVARIABLE}; do
-        if [[ "$DIR" != "$1" ]]; then
-          NEWPATH=${NEWPATH:+$NEWPATH:}$DIR
-        fi
-      done
-      # shellcheck disable=SC2086
-      export $PATHVARIABLE="$NEWPATH"
-    }
-    pathprepend() {
-      pathremove "$1" "${2:-PATH}"
-      local PATHVARIABLE=${2:-PATH}
-      # shellcheck disable=SC2086
-      export $PATHVARIABLE="$1${!PATHVARIABLE:+:${!PATHVARIABLE}}"
-    }
-    pathappend() {
-      pathremove "$1" "${2:-PATH}"
-      local PATHVARIABLE=${2:-PATH}
-      # shellcheck disable=SC2086
-      export $PATHVARIABLE="${!PATHVARIABLE:+${!PATHVARIABLE}:}$1"
-    }
-    export -f pathremove pathprepend pathappend
-  fi
+  pathremove() {
+    local IFS=':'
+    local NEWPATH="" DIR
+    local PATHVARIABLE=${2:-PATH}
+    # shellcheck disable=SC2086,SC2206
+    for DIR in ${!PATHVARIABLE}; do
+      if [[ "$DIR" != "$1" ]]; then
+        NEWPATH="${NEWPATH:+$NEWPATH:}$DIR"
+      fi
+    done
+    # shellcheck disable=SC2086
+    export $PATHVARIABLE="$NEWPATH"
+  }
+  pathprepend() {
+    pathremove "$1" "${2:-PATH}"
+    local PATHVARIABLE=${2:-PATH}
+    local cur="${!PATHVARIABLE-}"
+    # shellcheck disable=SC2086
+    export $PATHVARIABLE="$1${cur:+:$cur}"
+  }
+  pathappend() {
+    pathremove "$1" "${2:-PATH}"
+    local PATHVARIABLE=${2:-PATH}
+    local cur="${!PATHVARIABLE-}"
+    # shellcheck disable=SC2086
+    export $PATHVARIABLE="${cur:+$cur:}$1"
+  }
+  export -f pathremove pathprepend pathappend
 
   local f
   if [[ -d /etc/profile.d ]]; then
     for f in /etc/profile.d/*.sh; do
       [[ -e "$f" ]] || continue
-      # Do not abort the build if a profile snippet misbehaves; keep caller's -e state.
+      # Do not abort the build if a profile snippet misbehaves.
       # shellcheck disable=SC1090
       . "$f" || true
     done
@@ -766,13 +770,13 @@ alps_export_login_env() {
 
   # Hard fallbacks when profile.d snippets are missing.
   if [[ -d /opt/rustc/bin ]]; then
-    case ":${PATH}:" in
+    case ":${PATH-}:" in
       *:/opt/rustc/bin:*) ;;
       *) export PATH="/opt/rustc/bin${PATH:+:$PATH}" ;;
     esac
   fi
   if [[ -d /usr/local/bin ]]; then
-    case ":${PATH}:" in
+    case ":${PATH-}:" in
       *:/usr/local/bin:*) ;;
       *) export PATH="/usr/local/bin${PATH:+:$PATH}" ;;
     esac
