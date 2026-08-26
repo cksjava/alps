@@ -2,7 +2,7 @@
 
 ALPS_NAME="ALPS"
 ALPS_FULL_NAME="AryaLinux Package System"
-ALPS_VERSION="0.2.6"
+ALPS_VERSION="0.2.7"
 ALPS_AUTHOR="Chandrakant Singh"
 ALPS_AUTHOR_EMAIL="cks3383@gmail.com"
 ALPS_DESCRIPTION="Port-based package manager for AryaLinux (BLFS and extra packages)."
@@ -650,7 +650,8 @@ alps_ensure_sources() {
   # - label: …
   #   url: https://…
   #   filename: foo.patch
-  local patch_url="" patch_file=""
+  #   md5: …   (optional)
+  local patch_url="" patch_file="" patch_md5=""
   while IFS= read -r line || [[ -n "$line" ]]; do
     if [[ "$line" =~ ^[[:space:]]*url:[[:space:]]*(.*)$ ]]; then
       patch_url="${BASH_REMATCH[1]}"
@@ -658,6 +659,12 @@ alps_ensure_sources() {
       patch_url="${patch_url#\"}"
       patch_url="${patch_url%\'}"
       patch_url="${patch_url#\'}"
+    elif [[ "$line" =~ ^[[:space:]]*md5:[[:space:]]*(.*)$ ]]; then
+      patch_md5="${BASH_REMATCH[1]}"
+      patch_md5="${patch_md5%\"}"
+      patch_md5="${patch_md5#\"}"
+      patch_md5="${patch_md5%\'}"
+      patch_md5="${patch_md5#\'}"
     elif [[ "$line" =~ ^[[:space:]]*filename:[[:space:]]*(.*)$ ]]; then
       patch_file="${BASH_REMATCH[1]}"
       patch_file="${patch_file%\"}"
@@ -673,9 +680,11 @@ alps_ensure_sources() {
             alps_download "$patch_url" "$ALPS_SOURCES/$patch_file"
           fi
         fi
+        alps_verify_md5 "$ALPS_SOURCES/$patch_file" "$patch_md5"
       fi
       patch_url=""
       patch_file=""
+      patch_md5=""
     fi
   done < <(awk '
     /^patches:[[:space:]]*$/ {inp=1; next}
@@ -744,6 +753,10 @@ alps_run_build() {
   export LFS_SOURCES="$ALPS_SOURCES"
   export LFS_WORK="$ALPS_WORK"
   export LFS_JOBS="$ALPS_JOBS"
+  # Distro branding for ports that expand ${DISTRO_*} (e.g. rustc bootstrap.toml).
+  export DISTRO_NAME="${DISTRO_NAME:-AryaLinux}"
+  export DISTRO_VERSION="${DISTRO_VERSION:-2026}"
+  export DISTRO_CODENAME="${DISTRO_CODENAME:-Lazarus}"
 
   alps_ensure_sources "$dir"
 
@@ -826,7 +839,8 @@ EOF
 }
 
 alps_confirm() {
-  # Ask yes/no on a TTY; returns 0 for yes. Non-interactive → deny unless ALPS_ASSUME_YES=1.
+  # Ask yes/no on a TTY; returns 0 for yes. Empty reply = yes (default).
+  # Non-interactive → deny unless ALPS_ASSUME_YES=1.
   local prompt="${1:-Continue?}"
   local reply
   if [[ "${ALPS_ASSUME_YES:-0}" == "1" ]]; then
@@ -836,10 +850,10 @@ alps_confirm() {
     alps_log "error: non-interactive session — pass -y/--yes to confirm"
     return 1
   fi
-  printf '%s [y/N] ' "$prompt" >&2
+  printf '%s [Y/n] ' "$prompt" >&2
   read -r reply || return 1
   case "$reply" in
-    y|Y|yes|YES) return 0 ;;
+    ""|y|Y|yes|YES) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -999,8 +1013,9 @@ alps_install() {
   mb_total="${totals##* }"
   alps_log "Estimated time:   $(alps_format_sbu "$sbu_total")"
   alps_log "Estimated size:   $(alps_format_mb "$mb_total") (installed, from port metadata)"
+  echo "" >&2
 
-  alps_log "Will download (if needed) and build:"
+  alps_log "The following ports would be downloaded and installed:"
   alps_log "  ${to_build[*]}"
   if [[ "$assume_yes" != "1" ]]; then
     ALPS_ASSUME_YES=0
