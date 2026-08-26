@@ -2,7 +2,7 @@
 
 Port-based package manager for AryaLinux (BLFS and extra packages).
 
-Version in tree: **0.2.7**
+Version in tree: **0.2.10**
 
 ## Install / update on a running system
 

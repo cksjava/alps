@@ -2,7 +2,7 @@
 
 ALPS_NAME="ALPS"
 ALPS_FULL_NAME="AryaLinux Package System"
-ALPS_VERSION="0.2.7"
+ALPS_VERSION="0.2.10"
 ALPS_AUTHOR="Chandrakant Singh"
 ALPS_AUTHOR_EMAIL="cks3383@gmail.com"
 ALPS_DESCRIPTION="Port-based package manager for AryaLinux (BLFS and extra packages)."
@@ -721,6 +721,80 @@ alps_fetch() {
 
 # --- Build / install --------------------------------------------------------
 
+# Export parallelism for make / ninja / meson / cmake / cargo / rustc / scons.
+alps_export_build_jobs() {
+  local jobs
+  jobs="${ALPS_JOBS:-}"
+  if [[ -z "$jobs" || ! "$jobs" =~ ^[1-9][0-9]*$ ]]; then
+    jobs="$(nproc 2>/dev/null || echo 1)"
+  fi
+  export ALPS_JOBS="$jobs"
+  export LFS_JOBS="$jobs"
+  # GNU make (and many wrappers) honor MAKEFLAGS. Explicit ``make -j1`` still wins.
+  export MAKEFLAGS="${MAKEFLAGS:--j${jobs}}"
+  case "$MAKEFLAGS" in
+    *-j*) ;;
+    *) export MAKEFLAGS="-j${jobs} ${MAKEFLAGS}" ;;
+  esac
+  # CMake 3.12+ when ports use ``cmake --build`` without -j/--parallel.
+  export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-$jobs}"
+  # Cargo / crates nested under other builds.
+  export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$jobs}"
+  # SCons (rare in BLFS).
+  export SCONSFLAGS="${SCONSFLAGS:--j${jobs}}"
+  case "$SCONSFLAGS" in
+    *-j*) ;;
+    *) export SCONSFLAGS="-j${jobs} ${SCONSFLAGS}" ;;
+  esac
+
+  # Ninja does not read MAKEFLAGS; wrap so bare ``ninja`` / ``ninja install``
+  # use all cores. Skip if the caller already passed -j.
+  # shellcheck disable=SC2329
+  ninja() {
+    local _a _has_j=0
+    for _a in "$@"; do
+      case "$_a" in -j|-j*) _has_j=1; break ;; esac
+    done
+    if ((_has_j)); then
+      command ninja "$@"
+    else
+      command ninja -j "$ALPS_JOBS" "$@"
+    fi
+  }
+  # Samurai (ninja-compatible).
+  # shellcheck disable=SC2329
+  samu() {
+    local _a _has_j=0
+    for _a in "$@"; do
+      case "$_a" in -j|-j*) _has_j=1; break ;; esac
+    done
+    if ((_has_j)); then
+      command samu "$@"
+    else
+      command samu -j "$ALPS_JOBS" "$@"
+    fi
+  }
+  # ``meson compile`` accepts -j; other meson subcommands pass through.
+  # shellcheck disable=SC2329
+  meson() {
+    if [[ "${1:-}" == "compile" ]]; then
+      shift
+      local _a _has_j=0
+      for _a in "$@"; do
+        case "$_a" in -j|-j*) _has_j=1; break ;; esac
+      done
+      if ((_has_j)); then
+        command meson compile "$@"
+      else
+        command meson compile -j "$ALPS_JOBS" "$@"
+      fi
+    else
+      command meson "$@"
+    fi
+  }
+  export -f ninja samu meson
+}
+
 alps_run_script() {
   local script="$1"
   shift || true
@@ -744,7 +818,6 @@ alps_run_build() {
   export ALPS_WORK="${ALPS_WORK:-${ALPS_STATE}/work}"
   export ALPS_BOOTSCRIPTS="${ALPS_BOOTSCRIPTS:-/usr/share/alps/bootscripts}"
   export ALPS_SYSTEMD_UNITS="${ALPS_SYSTEMD_UNITS:-/usr/share/alps/systemd-units}"
-  export ALPS_JOBS="${ALPS_JOBS:-$(nproc 2>/dev/null || echo 1)}"
   # Patches / extra downloads staged beside extracted source (BLFS ../file).
   export ALPS_PATCH_FILES
   ALPS_PATCH_FILES="$(alps_patch_files "$dir")"
@@ -752,18 +825,18 @@ alps_run_build() {
   # Do not point LFS_* at /sources — keep ALPS builds self-contained.
   export LFS_SOURCES="$ALPS_SOURCES"
   export LFS_WORK="$ALPS_WORK"
-  export LFS_JOBS="$ALPS_JOBS"
   # Distro branding for ports that expand ${DISTRO_*} (e.g. rustc bootstrap.toml).
   export DISTRO_NAME="${DISTRO_NAME:-AryaLinux}"
   export DISTRO_VERSION="${DISTRO_VERSION:-2026}"
   export DISTRO_CODENAME="${DISTRO_CODENAME:-Lazarus}"
+  alps_export_build_jobs
 
   alps_ensure_sources "$dir"
 
   rm -rf "$ALPS_WORK/$name"
   mkdir -p "$ALPS_WORK"
 
-  alps_log "building $name $version (BLFS commands → live system)"
+  alps_log "building $name $version with $ALPS_JOBS job(s) (BLFS commands → live system)"
   alps_run_script "$dir/build.sh"
 }
 
@@ -801,7 +874,7 @@ alps_install_one() {
       export LFS="${LFS:-/}"
       export LFS_SOURCES="${ALPS_SOURCES:-${ALPS_STATE}/sources}"
       export LFS_WORK="${ALPS_WORK:-${ALPS_STATE}/work}"
-      export LFS_JOBS="${ALPS_JOBS:-$(nproc 2>/dev/null || echo 1)}"
+      alps_export_build_jobs
       mkdir -p "$LFS_SOURCES" "$LFS_WORK"
       bash "$legacy"
       cat > "$(alps_installed_meta "$name")" <<EOF
@@ -825,7 +898,7 @@ EOF
   export ALPS_WORK="${ALPS_WORK:-${ALPS_STATE}/work}"
   export ALPS_BOOTSCRIPTS="${ALPS_BOOTSCRIPTS:-/usr/share/alps/bootscripts}"
   export ALPS_SYSTEMD_UNITS="${ALPS_SYSTEMD_UNITS:-/usr/share/alps/systemd-units}"
-  export ALPS_JOBS="${ALPS_JOBS:-$(nproc 2>/dev/null || echo 1)}"
+  alps_export_build_jobs
   mkdir -p "$ALPS_SOURCES" "$ALPS_WORK"
   alps_run_script "$dir/preinstall.sh"
   if alps_is_meta "$dir"; then
@@ -1042,6 +1115,82 @@ alps_remove() {
   alps_log "removed metadata for $name (files not auto-purged; install was live BLFS commands)"
 }
 
+alps_clean() {
+  # Clear download cache and/or build work trees under /var/lib/alps.
+  local do_sources=0 do_work=0 assume_yes=0
+  local -a pos=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -y|--yes) assume_yes=1; shift ;;
+      --sources|-s) do_sources=1; shift ;;
+      --work|-w) do_work=1; shift ;;
+      --all|-a) do_sources=1; do_work=1; shift ;;
+      -h|--help)
+        cat <<EOF >&2
+Usage: alps clean [--sources] [--work] [--all] [-y|--yes]
+
+Remove cached downloads and/or temporary build trees.
+  --sources, -s   clear \$ALPS_SOURCES (default: /var/lib/alps/sources)
+  --work, -w      clear \$ALPS_WORK    (default: /var/lib/alps/work)
+  --all, -a       clear both (default when no target flags are given)
+  -y, --yes       do not ask for confirmation
+
+Installed packages and ports are not touched.
+EOF
+        return 0
+        ;;
+      -*)
+        alps_die "unknown option: $1 (try: alps clean --help)"
+        ;;
+      *)
+        pos+=("$1"); shift ;;
+    esac
+  done
+  ((${#pos[@]} == 0)) || alps_die "alps clean takes no package names (try: alps clean --help)"
+
+  # Default: clear both.
+  if (( do_sources == 0 && do_work == 0 )); then
+    do_sources=1
+    do_work=1
+  fi
+
+  export ALPS_SOURCES="${ALPS_SOURCES:-${ALPS_STATE}/sources}"
+  export ALPS_WORK="${ALPS_WORK:-${ALPS_STATE}/work}"
+
+  local -a targets=()
+  (( do_sources )) && targets+=("$ALPS_SOURCES")
+  (( do_work )) && targets+=("$ALPS_WORK")
+
+  local t size
+  alps_log "Will remove contents of:"
+  for t in "${targets[@]}"; do
+    if [[ -d "$t" ]]; then
+      size="$(du -sh "$t" 2>/dev/null | awk '{print $1}')"
+      alps_log "  $t ($size)"
+    else
+      alps_log "  $t (missing — nothing to do)"
+    fi
+  done
+
+  if [[ "$assume_yes" != "1" ]]; then
+    if ! alps_confirm "Proceed with clean?"; then
+      alps_log "Aborted."
+      return 1
+    fi
+  fi
+
+  for t in "${targets[@]}"; do
+    if [[ ! -d "$t" ]]; then
+      mkdir -p "$t"
+      alps_log "created empty $t"
+      continue
+    fi
+    # Delete contents, keep the directory itself.
+    find "$t" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+    alps_log "cleared $t"
+  done
+}
+
 alps_search() {
   local q="${1:-}"
   alps_ensure_dirs
@@ -1133,7 +1282,7 @@ alps_run_port() {
   export LFS="${LFS:-/}"
   export LFS_SOURCES="${ALPS_SOURCES:-${ALPS_STATE}/sources}"
   export LFS_WORK="${ALPS_WORK:-${ALPS_STATE}/work}"
-  export LFS_JOBS="${ALPS_JOBS:-$(nproc 2>/dev/null || echo 1)}"
+  alps_export_build_jobs
   mkdir -p "$LFS_SOURCES" "$LFS_WORK"
   bash "$script"
 }

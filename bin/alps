@@ -30,6 +30,9 @@ Usage:
       Print the install order as a space-separated list
   alps remove <name>
       Remove install metadata (files are not auto-purged)
+  alps clean [--sources] [--work] [--all] [-y]
+      Clear download cache (\$ALPS_SOURCES) and/or build trees (\$ALPS_WORK).
+      Default is both; -y skips confirmation
   alps sync
       Pull/update ports from ALPS_REPO_GIT (or ALPS_REPO_URL) into /var/lib/alps/ports
   alps sync --self
@@ -80,6 +83,9 @@ case "$cmd" in
         ;;
       remove)
         alps_remove "$@"
+        ;;
+      clean|clear-cache|clear)
+        alps_clean "$@"
         ;;
       sync)
         alps_sync "$@"
