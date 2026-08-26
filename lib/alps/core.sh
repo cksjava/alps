@@ -2,7 +2,7 @@
 
 ALPS_NAME="ALPS"
 ALPS_FULL_NAME="AryaLinux Package System"
-ALPS_VERSION="0.2.12"
+ALPS_VERSION="0.2.13"
 ALPS_AUTHOR="Chandrakant Singh"
 ALPS_AUTHOR_EMAIL="cks3383@gmail.com"
 ALPS_DESCRIPTION="Port-based package manager for AryaLinux (BLFS and extra packages)."
@@ -781,6 +781,11 @@ alps_export_login_env() {
       *) export PATH="/usr/local/bin${PATH:+:$PATH}" ;;
     esac
   fi
+
+  # BLFS Xorg build environment (xorg7 writes the same into profile.d).
+  : "${XORG_PREFIX:=/usr}"
+  : "${XORG_CONFIG:=--prefix=$XORG_PREFIX --sysconfdir=/etc --localstatedir=/var --disable-static}"
+  export XORG_PREFIX XORG_CONFIG
 }
 
 # Export parallelism for make / ninja / meson / cmake / cargo / rustc / scons.
