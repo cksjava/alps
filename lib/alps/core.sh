@@ -2,7 +2,7 @@
 
 ALPS_NAME="ALPS"
 ALPS_FULL_NAME="AryaLinux Package System"
-ALPS_VERSION="0.2.10"
+ALPS_VERSION="0.2.11"
 ALPS_AUTHOR="Chandrakant Singh"
 ALPS_AUTHOR_EMAIL="cks3383@gmail.com"
 ALPS_DESCRIPTION="Port-based package manager for AryaLinux (BLFS and extra packages)."
@@ -721,6 +721,64 @@ alps_fetch() {
 
 # --- Build / install --------------------------------------------------------
 
+# Non-interactive builds do not run a login shell, so /etc/profile.d (rustc,
+# extrapaths, …) is never applied. Define BLFS path helpers and source them.
+alps_export_login_env() {
+  if ! declare -F pathprepend >/dev/null 2>&1; then
+    # Same helpers as BLFS /etc/profile (needed before sourcing profile.d).
+    pathremove() {
+      local IFS=':'
+      local NEWPATH="" DIR
+      local PATHVARIABLE=${2:-PATH}
+      # shellcheck disable=SC2086,SC2206
+      for DIR in ${!PATHVARIABLE}; do
+        if [[ "$DIR" != "$1" ]]; then
+          NEWPATH=${NEWPATH:+$NEWPATH:}$DIR
+        fi
+      done
+      # shellcheck disable=SC2086
+      export $PATHVARIABLE="$NEWPATH"
+    }
+    pathprepend() {
+      pathremove "$1" "${2:-PATH}"
+      local PATHVARIABLE=${2:-PATH}
+      # shellcheck disable=SC2086
+      export $PATHVARIABLE="$1${!PATHVARIABLE:+:${!PATHVARIABLE}}"
+    }
+    pathappend() {
+      pathremove "$1" "${2:-PATH}"
+      local PATHVARIABLE=${2:-PATH}
+      # shellcheck disable=SC2086
+      export $PATHVARIABLE="${!PATHVARIABLE:+${!PATHVARIABLE}:}$1"
+    }
+    export -f pathremove pathprepend pathappend
+  fi
+
+  local f
+  if [[ -d /etc/profile.d ]]; then
+    for f in /etc/profile.d/*.sh; do
+      [[ -e "$f" ]] || continue
+      # Do not abort the build if a profile snippet misbehaves; keep caller's -e state.
+      # shellcheck disable=SC1090
+      . "$f" || true
+    done
+  fi
+
+  # Hard fallbacks when profile.d snippets are missing.
+  if [[ -d /opt/rustc/bin ]]; then
+    case ":${PATH}:" in
+      *:/opt/rustc/bin:*) ;;
+      *) export PATH="/opt/rustc/bin${PATH:+:$PATH}" ;;
+    esac
+  fi
+  if [[ -d /usr/local/bin ]]; then
+    case ":${PATH}:" in
+      *:/usr/local/bin:*) ;;
+      *) export PATH="/usr/local/bin${PATH:+:$PATH}" ;;
+    esac
+  fi
+}
+
 # Export parallelism for make / ninja / meson / cmake / cargo / rustc / scons.
 alps_export_build_jobs() {
   local jobs
@@ -829,6 +887,7 @@ alps_run_build() {
   export DISTRO_NAME="${DISTRO_NAME:-AryaLinux}"
   export DISTRO_VERSION="${DISTRO_VERSION:-2026}"
   export DISTRO_CODENAME="${DISTRO_CODENAME:-Lazarus}"
+  alps_export_login_env
   alps_export_build_jobs
 
   alps_ensure_sources "$dir"
@@ -874,6 +933,7 @@ alps_install_one() {
       export LFS="${LFS:-/}"
       export LFS_SOURCES="${ALPS_SOURCES:-${ALPS_STATE}/sources}"
       export LFS_WORK="${ALPS_WORK:-${ALPS_STATE}/work}"
+      alps_export_login_env
       alps_export_build_jobs
       mkdir -p "$LFS_SOURCES" "$LFS_WORK"
       bash "$legacy"
