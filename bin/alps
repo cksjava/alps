@@ -39,7 +39,7 @@ Usage:
   alps self-update
       Update ALPS itself from ALPS_SELF_GIT (binaries/libs; keeps your repos.conf)
   alps search <query>
-      Search available ports
+      Fuzzy-search ports (typos OK); shows version, install status, summary
   alps list
       List installed packages (name, version, install time)
   alps info <name>
@@ -113,7 +113,13 @@ case "$cmd" in
         alps_run_port "$@"
         ;;
       *)
-        alps_die "unknown command: $cmd (try: alps help)"
+        alps_log "error: unknown command: $cmd"
+        # Git-style typo hints: ``alps instal`` → install
+        if declare -F alps_print_did_you_mean >/dev/null 2>&1; then
+          alps_print_did_you_mean command "$cmd"
+        fi
+        alps_log "try: alps help"
+        exit 1
         ;;
     esac
     ;;

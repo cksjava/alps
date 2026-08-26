@@ -2,7 +2,7 @@
 
 ALPS_NAME="ALPS"
 ALPS_FULL_NAME="AryaLinux Package System"
-ALPS_VERSION="0.2.13"
+ALPS_VERSION="0.2.15"
 ALPS_AUTHOR="Chandrakant Singh"
 ALPS_AUTHOR_EMAIL="cks3383@gmail.com"
 ALPS_DESCRIPTION="Port-based package manager for AryaLinux (BLFS and extra packages)."
@@ -337,6 +337,10 @@ alps_self_update() {
     alps_atomic_install 755 "$cache/lib/alps/resolve_deps.py" /usr/lib/alps/resolve_deps.py \
       || alps_die "failed to install resolve_deps.py"
   fi
+  if [[ -f "$cache/lib/alps/search_ports.py" ]]; then
+    alps_atomic_install 755 "$cache/lib/alps/search_ports.py" /usr/lib/alps/search_ports.py \
+      || alps_die "failed to install search_ports.py"
+  fi
   alps_atomic_install 755 "$cache/bin/alps" /usr/bin/alps \
     || alps_die "failed to install /usr/bin/alps"
 
@@ -646,10 +650,10 @@ alps_ensure_sources() {
     alps_verify_md5 "$dest" "$md5"
   fi
 
-  # patches:
+  # patches: … and sources: … (xorg_batch multi-tarball lists)
   # - label: …
   #   url: https://…
-  #   filename: foo.patch
+  #   filename: foo.tar.xz
   #   md5: …   (optional)
   local patch_url="" patch_file="" patch_md5=""
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -687,7 +691,7 @@ alps_ensure_sources() {
       patch_md5=""
     fi
   done < <(awk '
-    /^patches:[[:space:]]*$/ {inp=1; next}
+    /^(patches|sources):[[:space:]]*$/ {inp=1; next}
     inp && /^[^[:space:]#-]/ {exit}
     inp {print}
   ' "$meta")
@@ -1121,8 +1125,13 @@ alps_install() {
   alps_ensure_dirs
 
   local -a plan=()
-  mapfile -t plan < <(alps_resolve_deps "$name" "$verbose")
-  [[ ${#plan[@]} -gt 0 ]] || alps_die "empty install plan for $name"
+  local resolve_rc=0
+  mapfile -t plan < <(alps_resolve_deps "$name" "$verbose") || resolve_rc=$?
+  if [[ $resolve_rc -ne 0 || ${#plan[@]} -eq 0 ]]; then
+    alps_log "error: cannot build install plan for '$name'"
+    alps_print_did_you_mean package "$name"
+    exit 1
+  fi
 
   local -a to_build=() already=()
   local pkg
@@ -1260,9 +1269,92 @@ EOF
   done
 }
 
+alps_search_helper() {
+  local helper="${ALPS_ROOT}/search_ports.py"
+  if [[ ! -f "$helper" ]]; then
+    # Builder checkout / uninstalled layout
+    local here
+    here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    [[ -f "$here/search_ports.py" ]] && helper="$here/search_ports.py"
+  fi
+  [[ -f "$helper" ]] || return 1
+  python3 "$helper" "$@"
+}
+
+alps_suggest_command() {
+  local token="$1"
+  alps_search_helper suggest-cmd "$token" 2>/dev/null || true
+}
+
+alps_suggest_packages() {
+  local query="$1"
+  local -a dirs=()
+  [[ -d "$ALPS_PORTS" ]] && dirs+=(--ports-dir "$ALPS_PORTS")
+  [[ -d /usr/share/alps/ports ]] && dirs+=(--ports-dir /usr/share/alps/ports)
+  # Also search builder trees when developing
+  [[ -d "${ALPS_BUILDER_PORTS:-}" ]] && dirs+=(--ports-dir "$ALPS_BUILDER_PORTS")
+  alps_search_helper suggest-pkg "$query" "${dirs[@]}" --limit 8 2>/dev/null || true
+}
+
+alps_print_did_you_mean() {
+  # Usage: alps_print_did_you_mean command|package <token>
+  local kind="$1" token="$2"
+  local -a hits=()
+  local line
+  if [[ "$kind" == "command" ]]; then
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && hits+=("$line")
+    done < <(alps_suggest_command "$token")
+  else
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && hits+=("$line")
+    done < <(alps_suggest_packages "$token")
+  fi
+  [[ ${#hits[@]} -gt 0 ]] || return 0
+  if [[ ${#hits[@]} -eq 1 ]]; then
+    alps_log "Did you mean '${hits[0]}'?"
+  else
+    alps_log "Did you mean one of these?"
+    local h
+    for h in "${hits[@]}"; do
+      alps_log "	$h"
+    done
+  fi
+}
+
 alps_search() {
   local q="${1:-}"
   alps_ensure_dirs
+  if [[ -z "$q" ]]; then
+    alps_die "usage: alps search <query>"
+  fi
+  shift || true
+
+  local helper="${ALPS_ROOT}/search_ports.py"
+  if [[ ! -f "$helper" ]]; then
+    local here
+    here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    [[ -f "$here/search_ports.py" ]] && helper="$here/search_ports.py"
+  fi
+
+  if [[ -f "$helper" ]]; then
+    local -a dirs=()
+    [[ -d "$ALPS_PORTS" ]] && dirs+=(--ports-dir "$ALPS_PORTS")
+    [[ -d /usr/share/alps/ports ]] && dirs+=(--ports-dir /usr/share/alps/ports)
+    # Optional: builder ports-blfs when ALPS_BUILDER_PORTS is set
+    [[ -n "${ALPS_BUILDER_PORTS:-}" && -d "$ALPS_BUILDER_PORTS" ]] \
+      && dirs+=(--ports-dir "$ALPS_BUILDER_PORTS")
+    if ! python3 "$helper" search "$q" "$@" \
+      "${dirs[@]}" \
+      --installed-dir "${ALPS_STATE}/installed"
+    then
+      return 1
+    fi
+    return 0
+  fi
+
+  # Fallback: plain substring grep if helper missing
+  alps_log "warning: search_ports.py missing — substring search only"
   {
     find "$ALPS_PORTS" /usr/share/alps/ports -name 'meta.yaml' 2>/dev/null \
       | while read -r m; do basename "$(dirname "$m")"; done
@@ -1294,10 +1386,15 @@ alps_info() {
   if [[ -f "$meta" ]]; then
     echo "status=installed"
     cat "$meta"
+    # Also show port recipe path if present
+    local dir
+    if dir="$(alps_port_dir "$name" 2>/dev/null)"; then
+      echo "port_dir=$dir"
+    fi
     return 0
   fi
   local dir
-  if dir="$(alps_ensure_port_dir "$name")"; then
+  if dir="$(alps_ensure_port_dir "$name" 2>/dev/null)"; then
     echo "status=available"
     echo "port_dir=$dir"
     cat "$dir/meta.yaml"
@@ -1310,7 +1407,9 @@ alps_info() {
     echo "legacy=1"
     return 0
   fi
-  alps_die "unknown package: $name"
+  alps_log "error: unknown package: $name"
+  alps_print_did_you_mean package "$name"
+  exit 1
 }
 
 alps_bootscript() {
