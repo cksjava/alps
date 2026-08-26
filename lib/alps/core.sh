@@ -2,7 +2,7 @@
 
 ALPS_NAME="ALPS"
 ALPS_FULL_NAME="AryaLinux Package System"
-ALPS_VERSION="0.2.15"
+ALPS_VERSION="0.2.16"
 ALPS_AUTHOR="Chandrakant Singh"
 ALPS_AUTHOR_EMAIL="cks3383@gmail.com"
 ALPS_DESCRIPTION="Port-based package manager for AryaLinux (BLFS and extra packages)."
@@ -333,14 +333,13 @@ alps_self_update() {
   # Replace libs first (already sourced into this shell), then the driver script.
   alps_atomic_install 644 "$cache/lib/alps/core.sh" /usr/lib/alps/core.sh \
     || alps_die "failed to install core.sh"
-  if [[ -f "$cache/lib/alps/resolve_deps.py" ]]; then
-    alps_atomic_install 755 "$cache/lib/alps/resolve_deps.py" /usr/lib/alps/resolve_deps.py \
-      || alps_die "failed to install resolve_deps.py"
-  fi
-  if [[ -f "$cache/lib/alps/search_ports.py" ]]; then
-    alps_atomic_install 755 "$cache/lib/alps/search_ports.py" /usr/lib/alps/search_ports.py \
-      || alps_die "failed to install search_ports.py"
-  fi
+  # Install every Python helper shipped under lib/alps/ (resolve_deps, search_ports, …).
+  local py
+  for py in "$cache"/lib/alps/*.py; do
+    [[ -f "$py" ]] || continue
+    alps_atomic_install 755 "$py" "/usr/lib/alps/$(basename "$py")" \
+      || alps_die "failed to install $(basename "$py")"
+  done
   alps_atomic_install 755 "$cache/bin/alps" /usr/bin/alps \
     || alps_die "failed to install /usr/bin/alps"
 
@@ -1354,15 +1353,36 @@ alps_search() {
   fi
 
   # Fallback: plain substring grep if helper missing
-  alps_log "warning: search_ports.py missing — substring search only"
-  {
-    find "$ALPS_PORTS" /usr/share/alps/ports -name 'meta.yaml' 2>/dev/null \
-      | while read -r m; do basename "$(dirname "$m")"; done
-    find "$ALPS_PORTS" /usr/share/alps/ports -name '*.alps.port' 2>/dev/null \
-      | sed 's|.*/||; s/\.alps\.port$//'
-    find "$ALPS_PORTS" /usr/share/alps/ports -name '*.port.sh' 2>/dev/null \
-      | sed 's|.*/||; s/\.port\.sh$//'
-  } | sort -u | grep -i "$q" || true
+  alps_log "warning: search_ports.py missing at ${ALPS_ROOT}/search_ports.py"
+  alps_log "hint: run 'alps self-update' (after publishing ALPS 0.2.16+) or reinstall extras-alps"
+  local -a names=()
+  local line
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && names+=("$line")
+  done < <(
+    {
+      find "$ALPS_PORTS" /usr/share/alps/ports -name 'meta.yaml' 2>/dev/null \
+        | while read -r m; do basename "$(dirname "$m")"; done
+      find "$ALPS_PORTS" /usr/share/alps/ports -name '*.alps.port' 2>/dev/null \
+        | sed 's|.*/||; s/\.alps\.port$//'
+      find "$ALPS_PORTS" /usr/share/alps/ports -name '*.port.sh' 2>/dev/null \
+        | sed 's|.*/||; s/\.port\.sh$//'
+    } | sort -u | grep -i -- "$q" || true
+  )
+  if [[ ${#names[@]} -eq 0 ]]; then
+    alps_log "No ports matching '$q' (is 'alps sync' done?)."
+    return 1
+  fi
+  local n
+  printf '%s\n' "STATUS     NAME"
+  printf '%s\n' "------     ----"
+  for n in "${names[@]}"; do
+    if alps_is_installed "$n"; then
+      printf '%-10s %s\n' "installed" "$n"
+    else
+      printf '%-10s %s\n' "available" "$n"
+    fi
+  done
 }
 
 alps_list() {

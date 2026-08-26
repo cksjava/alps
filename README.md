@@ -2,7 +2,7 @@
 
 Port-based package manager for AryaLinux (BLFS and extra packages).
 
-Version in tree: **0.2.15**
+Version in tree: **0.2.16**
 
 ## Install / update on a running system
 
@@ -28,6 +28,7 @@ alps sync
 bin/alps
 lib/alps/core.sh
 lib/alps/resolve_deps.py
+lib/alps/search_ports.py
 etc/alps/repos.conf
 share/alps/bootscripts/
 share/alps/systemd-units/
