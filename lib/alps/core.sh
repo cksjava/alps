@@ -2,7 +2,7 @@
 
 ALPS_NAME="ALPS"
 ALPS_FULL_NAME="AryaLinux Package System"
-ALPS_VERSION="0.2.16"
+ALPS_VERSION="0.2.18"
 ALPS_AUTHOR="Chandrakant Singh"
 ALPS_AUTHOR_EMAIL="cks3383@gmail.com"
 ALPS_DESCRIPTION="Port-based package manager for AryaLinux (BLFS and extra packages)."
@@ -654,46 +654,59 @@ alps_ensure_sources() {
   #   url: https://…
   #   filename: foo.tar.xz
   #   md5: …   (optional)
+  #
+  # Flush per list item — do NOT download on ``filename:`` alone. PyYAML emits
+  # ``md5:`` after ``filename:``, so verifying at filename time either skipped
+  # the checksum or leaked the previous entry's md5 onto the next file (lua
+  # tests md5 applied to the shared-library patch).
   local patch_url="" patch_file="" patch_md5=""
+
+  _alps_flush_extra_download() {
+    if [[ -n "$patch_url" && -n "$patch_file" ]]; then
+      if [[ ! -f "$ALPS_SOURCES/$patch_file" ]]; then
+        if [[ -f "/sources/$patch_file" ]]; then
+          ln -f "/sources/$patch_file" "$ALPS_SOURCES/$patch_file" 2>/dev/null \
+            || cp -a "/sources/$patch_file" "$ALPS_SOURCES/$patch_file"
+        else
+          alps_download "$patch_url" "$ALPS_SOURCES/$patch_file"
+        fi
+      fi
+      alps_verify_md5 "$ALPS_SOURCES/$patch_file" "$patch_md5"
+    fi
+    patch_url=""
+    patch_file=""
+    patch_md5=""
+  }
+
   while IFS= read -r line || [[ -n "$line" ]]; do
-    if [[ "$line" =~ ^[[:space:]]*url:[[:space:]]*(.*)$ ]]; then
+    if [[ "$line" =~ ^[[:space:]]*-[[:space:]] ]]; then
+      _alps_flush_extra_download
+    fi
+    if [[ "$line" =~ ^[[:space:]]*-?[[:space:]]*url:[[:space:]]*(.*)$ ]]; then
       patch_url="${BASH_REMATCH[1]}"
       patch_url="${patch_url%\"}"
       patch_url="${patch_url#\"}"
       patch_url="${patch_url%\'}"
       patch_url="${patch_url#\'}"
-    elif [[ "$line" =~ ^[[:space:]]*md5:[[:space:]]*(.*)$ ]]; then
+    elif [[ "$line" =~ ^[[:space:]]*-?[[:space:]]*md5:[[:space:]]*(.*)$ ]]; then
       patch_md5="${BASH_REMATCH[1]}"
       patch_md5="${patch_md5%\"}"
       patch_md5="${patch_md5#\"}"
       patch_md5="${patch_md5%\'}"
       patch_md5="${patch_md5#\'}"
-    elif [[ "$line" =~ ^[[:space:]]*filename:[[:space:]]*(.*)$ ]]; then
+    elif [[ "$line" =~ ^[[:space:]]*-?[[:space:]]*filename:[[:space:]]*(.*)$ ]]; then
       patch_file="${BASH_REMATCH[1]}"
       patch_file="${patch_file%\"}"
       patch_file="${patch_file#\"}"
       patch_file="${patch_file%\'}"
       patch_file="${patch_file#\'}"
-      if [[ -n "$patch_url" && -n "$patch_file" ]]; then
-        if [[ ! -f "$ALPS_SOURCES/$patch_file" ]]; then
-          if [[ -f "/sources/$patch_file" ]]; then
-            ln -f "/sources/$patch_file" "$ALPS_SOURCES/$patch_file" 2>/dev/null \
-              || cp -a "/sources/$patch_file" "$ALPS_SOURCES/$patch_file"
-          else
-            alps_download "$patch_url" "$ALPS_SOURCES/$patch_file"
-          fi
-        fi
-        alps_verify_md5 "$ALPS_SOURCES/$patch_file" "$patch_md5"
-      fi
-      patch_url=""
-      patch_file=""
-      patch_md5=""
     fi
   done < <(awk '
     /^(patches|sources):[[:space:]]*$/ {inp=1; next}
     inp && /^[^[:space:]#-]/ {exit}
     inp {print}
   ' "$meta")
+  _alps_flush_extra_download
 }
 
 # Space-separated extra download filenames from meta.yaml patches: (for ../ staging).
@@ -816,6 +829,8 @@ alps_export_build_jobs() {
     *-j*) ;;
     *) export SCONSFLAGS="-j${jobs} ${SCONSFLAGS}" ;;
   esac
+  # BLFS installs Python wheels as root; silence pip's venv warning.
+  export PIP_ROOT_USER_ACTION="${PIP_ROOT_USER_ACTION:-ignore}"
 
   # Ninja does not read MAKEFLAGS; wrap so bare ``ninja`` / ``ninja install``
   # use all cores. Skip if the caller already passed -j.
